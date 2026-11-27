@@ -43,6 +43,7 @@
 #include "veyra/gfx/FsrFgPresenter.h"
 #include "veyra/gfx/AmfFrcBackend.h"
 #include "veyra/gfx/RifeDmlBackend.h"
+#include "veyra/gfx/NeuFlowDmlBackend.h"
 #include "veyra/ngx/DlssNrParameters.h"
 #include "veyra/ngx/DlssNrRuntimeAdapter.h"
 #include "veyra/ngx/DlssSrBackend.h"
@@ -1047,6 +1048,7 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc)
     if (!initVfg()) return false;
     if (!initAmfFrc()) return false;
     if (!initRife()) return false;
+    initNeuFlow();
     if (!initHudLock()) return false;
     if(nrEnabled_&&GetEnvironmentVariableW(L"VEYRA_TEST_NR_INIT_FAILURE",nullptr,0)){
         failedBackend_=engine::FailedBackend::Nr;
@@ -1919,6 +1921,20 @@ bool EnhanceGraph::initAmfFrc()
     return true;
 }
 bool EnhanceGraph::rifeActive() const { return rife_&&rife_->ready(); }
+void EnhanceGraph::initNeuFlow()
+{
+    neuFlow_.reset();
+    wchar_t env[4]{};
+    const bool wanted=GetEnvironmentVariableW(L"VEYRA_FG_NEUFLOW",env,4)&&env[0]==L'1';
+    if(!wanted||!fgEnabled_||desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Dlss||!flowRefine_||!fgBaseFlow_)return;
+    if(!gfx::NeuFlowDmlBackend::runtimeInstalled()){veyra::log::warn("neuflow","runtime\\rife DLLs or runtime\\neuflow model missing; DLSS FG keeps optical-flow motion");return;}
+    auto backend=std::make_unique<gfx::NeuFlowDmlBackend>();
+    if(!backend->initialize(context_.device(),ring_->queue(),workW_,workH_,outputFormat())){
+        veyra::log::warn("neuflow","initialization failed; DLSS FG keeps optical-flow motion");return;
+    }
+    neuFlow_=std::move(backend);
+    veyra::log::info("graph","FG motion: NeuFlow v2 learned flow replaces the optical-flow vectors for DLSS FG");
+}
 bool EnhanceGraph::initRife()
 {
     if(!fgEnabled_||!rifeEnabled())return true;
@@ -4766,6 +4782,14 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         if(!rife_->capture(list,fgFrame)){failedBackend_=engine::FailedBackend::Fg;return false;}
         tracker_.transition(list,fgFrame,D3D12_RESOURCE_STATE_COMMON);
     }
+    // NeuFlow sees every real frame (also pairs skipped for budget), so its pair is always the
+    // last two real frames; the network runs after this list is submitted.
+    if(neuFlow_&&fgBackendAvailable){
+        if(resetFg)neuFlow_->reset();
+        tracker_.transition(list,fgFrame,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        if(!neuFlow_->capture(list,fgFrame)){veyra::log::warn("neuflow","capture failed; back to optical-flow motion");neuFlow_.reset();}
+        tracker_.transition(list,fgFrame,D3D12_RESOURCE_STATE_COMMON);
+    }
     composeExclusion(list,parity,parity,exclusionUi_[parity]!=nullptr,!reset&&prevValid_);
     // Live HUD Lock learns from this real frame against the previous one (enhanced colours).
     if(hudLock_&&!hudLock_->update(list,tracker_,parity,!prevValid_))veyra::log::warn("hud-lock","update skipped");
@@ -4775,6 +4799,18 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
     if(!runFg)gpuTimer_.submitted(ring_->lastSignaledValue());
     out.videoFenceValue = ring_->lastSignaledValue();
     out.videoFenceObject = ring_->fence();
+
+    // NeuFlow: network on this queue after the list above, then its flow replaces the
+    // optical-flow vectors DLSS FG (and the ghost repair) read from fgBaseFlow_.
+    if(runFg&&!resetFg&&neuFlow_&&neuFlow_->hasPair()&&fgBaseFlow_&&fgCreated()){
+        if(neuFlow_->run()){
+            auto* nlist=ring_->acquireNext(slot,st);if(!nlist)return false;
+            tracker_.transition(nlist,fgBaseFlow_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if(!neuFlow_->unpack(nlist,fgBaseFlow_.Get()))veyra::log::warn("neuflow","unpack failed");
+            tracker_.uavBarrier(nlist,fgBaseFlow_.Get());
+            if(!submitGraph(slot))return false;
+        }else{veyra::log::warn("neuflow","run failed; back to optical-flow motion");neuFlow_.reset();}
+    }
 
     // FG reads enhanced SDR color, not the pre-NR guidance input.
     if (runFg && fgCreated()) {
@@ -5313,6 +5349,7 @@ void EnhanceGraph::shutdown()
     vfgBackend_.reset();
     amfFrc_.reset();
     rife_.reset();
+    neuFlow_.reset();
     amfSr_={};amfSrCodedInput_={};amfSrCodedOutput_={};amfSrTransfer_={};
     nisSr_={};
     if (fgBackend_) featuresReleased=fgBackend_->release()&&featuresReleased;

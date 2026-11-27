@@ -62,6 +62,7 @@ class AmfVideoSrBackend;
 class FsrFgPresenter;
 class AmfFrcBackend;
 class RifeDmlBackend;
+class NeuFlowDmlBackend;
 }
 
 namespace veyra::ngx {
@@ -928,6 +929,9 @@ private:
     bool initVfg();
     bool initAmfFrc();
     bool initRife();
+    // NeuFlow v2 learned flow for DLSS FG motion (VEYRA_FG_NEUFLOW=1): replaces the optical-flow
+    // vectors in fgBaseFlow_ after the real frame is final. Optional: a failed start only logs.
+    void initNeuFlow();
     std::unique_ptr<VfgBackend> vfgBackend_;
     // RTX 40 series: opens the Blackwell-only multi-frame gate in the mapped
     // DLSS-G runtime. Never touched on any other architecture.
@@ -1246,6 +1250,7 @@ private:
     std::unique_ptr<gfx::FsrFgPresenter> fsrFgBackend_;
     std::unique_ptr<gfx::AmfFrcBackend> amfFrc_;
     std::unique_ptr<gfx::RifeDmlBackend> rife_;
+    std::unique_ptr<gfx::NeuFlowDmlBackend> neuFlow_;
     std::unique_ptr<HudLock> hudLock_;  // Live HUD Lock (from PushFPS)
     bool initHudLock();
     std::unique_ptr<HudProtect> hudProtect_;
