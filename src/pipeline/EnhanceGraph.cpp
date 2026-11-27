@@ -889,8 +889,9 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc)
     flowClaims_=occlusionCheck&&fidelityFlow;
     // Motion-layer depth for DLSS FG (replaces the constant far depth); VEYRA_FG_DEPTH=0 turns it off.
     wchar_t fgDepthEnv[4]{};
+    // Opt-in (VEYRA_FG_DEPTH=1, 2 = oracle): DLSS FG showed no response to depth on video (2026-11-27).
     fgDepth_=flowRefine_&&fgEnabled_&&desc_.frameGenerationBackend==engine::FrameGenerationBackend::Dlss&&
-        !(GetEnvironmentVariableW(L"VEYRA_FG_DEPTH",fgDepthEnv,4)&&fgDepthEnv[0]==L'0');
+        GetEnvironmentVariableW(L"VEYRA_FG_DEPTH",fgDepthEnv,4)&&(fgDepthEnv[0]==L'1'||fgDepthEnv[0]==L'2');
     fgDepthOracle_=fgDepth_&&fgDepthEnv[0]==L'2'; // diagnostic: fixed character ellipse
     wchar_t fgRepairEnv[4]{};
     const bool repairSet=GetEnvironmentVariableW(L"VEYRA_FG_REPAIR",fgRepairEnv,4)!=0;
