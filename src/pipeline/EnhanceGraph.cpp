@@ -1872,7 +1872,7 @@ void EnhanceGraph::repairGenerated(ID3D12GraphicsCommandList* list,unsigned gene
     makeUav(context_.device(),gen,outputFormat(),cpuHandleOf(fgRepairPass_,base+5));
     // Distances in the output encoding (PQ / sRGB): candidates within ~0.03 agree, a generated
     // pixel ~0.05-0.12 away from both is a blend. Flags: 1 mask, 2 repair, 4 pan guard.
-    const uint32_t flags=(fgRepairDebug_?1u:0u)|(fgRepair_?2u:0u)|(fgPanGuard_&&fgDepthPeak_?4u:0u);
+    const uint32_t flags=(fgRepairDebug_?1u:0u)|(fgRepair_?2u:0u)|(fgPanGuard_&&fgDepthPeak_?4u:0u)|(neuFlow_&&neuFlow_->ready()?8u:0u);
     const float c[8]={uintBits(workW_),uintBits(workH_),t,.05f,.12f,.03f,.08f,uintBits(flags)};
     fgRepairPass_.bind(list,c,gpuHandleOf(fgRepairPass_,base).ptr,gpuHandleOf(fgRepairPass_,base+5).ptr);
     list->Dispatch((workW_+15)/16,(workH_+15)/16,1);

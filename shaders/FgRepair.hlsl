@@ -32,7 +32,8 @@ cbuffer FgRepairConstants : register(b0)
     float devHi;      // ... and fully at this distance
     float agreeLo;    // candidates closer than this agree fully
     float agreeHi;    // ... and not at all from this distance
-    uint flags;       // 1: show the repair mask in magenta, 2: repair on, 4: pan guard on
+    uint flags;       // 1: show the repair mask in magenta, 2: repair on, 4: pan guard on,
+                      // 8: vectors come from learned flow (repair moving areas too)
 };
 
 float3 clampedColour(float4 c) { return saturate(c.rgb); }
@@ -59,7 +60,10 @@ void main(uint3 id : SV_DispatchThreadID)
     // the same unwarped pixel, so their agreement cannot come from two equally wrong warps. Moving
     // areas keep the interpolator's output (tested 2026-11-27: repairing them with the warped
     // candidates smeared low-texture background such as building fronts).
-    const float still = 1.0 - smoothstep(2.0, 6.0, length(v));
+    // With learned flow (flags & 8: NeuFlow vectors) the warped candidates are trustworthy in
+    // moving areas too, so the repair covers the whole picture (DLSS FG follows the vectors only
+    // loosely and bends panning background on its own; 2026-11-27).
+    const float still = (flags & 8u) != 0 ? 1.0 : 1.0 - smoothstep(2.0, 6.0, length(v));
     const float w = (flags & 3u) != 0 ? agreement * deviation * still : 0.0;
 
     // Pan guard: during fast camera pans the interpolated frame is replaced by the nearest real
