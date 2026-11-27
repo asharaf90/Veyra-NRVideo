@@ -891,6 +891,11 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc)
     wchar_t fgDepthEnv[4]{};
     fgDepth_=flowRefine_&&fgEnabled_&&desc_.frameGenerationBackend==engine::FrameGenerationBackend::Dlss&&
         !(GetEnvironmentVariableW(L"VEYRA_FG_DEPTH",fgDepthEnv,4)&&fgDepthEnv[0]==L'0');
+    fgDepthOracle_=fgDepth_&&fgDepthEnv[0]==L'2'; // diagnostic: fixed character ellipse
+    wchar_t fgRepairEnv[4]{};
+    const bool repairSet=GetEnvironmentVariableW(L"VEYRA_FG_REPAIR",fgRepairEnv,4)!=0;
+    fgRepair_=flowRefine_&&fgEnabled_&&desc_.frameGenerationBackend==engine::FrameGenerationBackend::Dlss&&!(repairSet&&fgRepairEnv[0]==L'0');
+    fgRepairDebug_=fgRepair_&&repairSet&&fgRepairEnv[0]==L'2'?1u:0u;
     uint64_t budget=0,usage=0;
     // Every NR layer allocates its own full set of textures, and a stabilised
     // layer adds two history/guide pairs on top. The stack is bounded (16 nodes),
@@ -1185,8 +1190,15 @@ bool EnhanceGraph::createResources()
         if(fgDepth_){
             // 64x64 bins x (count, sum x, sum y) and the 4-value peak record.
             fgDepthHistogram_=makeTexture(context_.device(),3*64,64,DXGI_FORMAT_R32_UINT,true);
-            fgDepthPeak_=makeTexture(context_.device(),4,1,DXGI_FORMAT_R32_UINT,true);
+            fgDepthPeak_=makeTexture(context_.device(),8,1,DXGI_FORMAT_R32_UINT,true);
             if(!fgDepthHistogram_||!fgDepthPeak_)return false;
+            // Readback of the 8-value peak record for the once-a-second diagnostics line.
+            D3D12_RESOURCE_DESC bd{};bd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;bd.Width=256;bd.Height=1;bd.DepthOrArraySize=1;bd.MipLevels=1;bd.SampleDesc.Count=1;bd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_READBACK;
+            if(FAILED(context_.device()->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&fgDepthReadback_))))return false;
+            void* mapped=nullptr;D3D12_RANGE whole{0,256};
+            if(FAILED(fgDepthReadback_->Map(0,&whole,&mapped))||!mapped)return false;
+            fgDepthMapped_=static_cast<const uint32_t*>(mapped);fgDepthFrames_=0;
         }
     }
     if(presentSinkFg()||(fgEnabled_&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Vfg))
@@ -1194,7 +1206,8 @@ bool EnhanceGraph::createResources()
         flowClaims_?"refined FidelityFX (FlowRefine+FlowClaim+FlowFill)":!flowRefine_?"validated flow":
         desc_.opticalFlowBackend==engine::OpticalFlowBackend::AmdFidelityFx?"refined FidelityFX (FlowRefine+FlowFill)":"refined NVOF (FlowRefine+FlowFill)"));
     if(fgEnabled_&&desc_.frameGenerationBackend==engine::FrameGenerationBackend::Dlss)
-        veyra::log::info("graph",std::format("FG depth: {}",fgDepth_?"motion layers (FgDepth)":"constant 0.9"));
+        veyra::log::info("graph",std::format("FG depth: {} | ghost repair: {}",!fgDepth_?"constant 0.9":fgDepthOracle_?"ORACLE ellipse (diagnostic)":"motion layers (FgDepth)",
+            !fgRepair_?"off":fgRepairDebug_?"MASK (diagnostic)":"on"));
     // Colour grade tables (v4): only allocated when the stage is enabled.
     colorActive_=desc_.color.enabled&&!desc_.nodeColor(0);
     if(colorActive_){
@@ -1273,6 +1286,7 @@ bool EnhanceGraph::createResources()
         genFrame_[i]=makeTexture(context_.device(),used?workW_:1,used?workH_:1,outputFormat(),true);
         if(!genFrame_[i])return false;
     }
+    if(fgRepair_){fgRepairCopy_=makeTexture(context_.device(),workW_,workH_,outputFormat(),false);if(!fgRepairCopy_)return false;}
     nrZeroMotion_ = makeTexture(context_.device(), workW_, workH_, DXGI_FORMAT_R16G16_FLOAT, false);
     nrZeroDepth_ = makeTexture(context_.device(), workW_, workH_, DXGI_FORMAT_R32_FLOAT, false);
     // Test-only grid override for flow-quality experiments (1/2/4 per the caps list).
@@ -1808,6 +1822,48 @@ void EnhanceGraph::composeHudProtect(ID3D12GraphicsCommandList* list,unsigned sl
     gpuTimer_.mark(list,stage);
     hudProtect_->compose(list,tracker_,slot,genFrame_[slot].Get(),parity,subframe*2<=multiplier?1-parity:parity);
     gpuTimer_.mark(list,stage,true);
+}
+
+void EnhanceGraph::repairGenerated(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned parity,float t){
+    if(!fgRepair_||!fgRepairCopy_||!fgBaseFlow_||generatedSlot>=kGeneratedPoolSlots)return;
+    ID3D12Resource* gen=genFrame_[generatedSlot].Get();
+    ID3D12Resource* previous=fgInput(1-parity);
+    ID3D12Resource* current=fgInput(parity);
+    if(!gen||!previous||!current)return;
+    // The pass reads a copy of the generated frame and writes the frame in place.
+    tracker_.transition(list,gen,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    tracker_.transition(list,fgRepairCopy_.Get(),D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyResource(fgRepairCopy_.Get(),gen);
+    tracker_.transition(list,fgRepairCopy_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker_.transition(list,previous,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker_.transition(list,current,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker_.transition(list,fgBaseFlow_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker_.transition(list,gen,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // One descriptor region per generated slot: a slot is only reused after its frame retired.
+    const UINT base=generatedSlot*5;
+    auto viewFormat=[](DXGI_FORMAT f){
+        switch(f){
+            case DXGI_FORMAT_R10G10B10A2_TYPELESS:return DXGI_FORMAT_R10G10B10A2_UNORM;
+            case DXGI_FORMAT_R8G8B8A8_TYPELESS:return DXGI_FORMAT_R8G8B8A8_UNORM;
+            case DXGI_FORMAT_B8G8R8A8_TYPELESS:return DXGI_FORMAT_B8G8R8A8_UNORM;
+            case DXGI_FORMAT_R16G16B16A16_TYPELESS:return DXGI_FORMAT_R16G16B16A16_FLOAT;
+            default:return f;
+        }};
+    auto stage=[&](ID3D12Resource* r,DXGI_FORMAT f,UINT slot){
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};d.Format=f;d.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;d.Texture2D.MipLevels=1;
+        stager_.stageSrv(r,&d,fgRepairPass_.heap.Get(),base+slot);};
+    stage(fgRepairCopy_.Get(),viewFormat(fgRepairCopy_->GetDesc().Format),0);
+    stage(previous,viewFormat(previous->GetDesc().Format),1);
+    stage(current,viewFormat(current->GetDesc().Format),2);
+    stage(fgBaseFlow_.Get(),DXGI_FORMAT_R16G16_FLOAT,3);
+    makeUav(context_.device(),gen,outputFormat(),cpuHandleOf(fgRepairPass_,base+4));
+    // Distances in the output encoding (PQ / sRGB): candidates within ~0.03 agree, a generated
+    // pixel ~0.05-0.12 away from both is a blend.
+    const float c[8]={uintBits(workW_),uintBits(workH_),t,.05f,.12f,.03f,.08f,uintBits(fgRepairDebug_)};
+    fgRepairPass_.bind(list,c,gpuHandleOf(fgRepairPass_,base).ptr,gpuHandleOf(fgRepairPass_,base+4).ptr);
+    list->Dispatch((workW_+15)/16,(workH_+15)/16,1);
+    tracker_.uavBarrier(list,gen);
 }
 
 bool EnhanceGraph::initHudLock() {
@@ -2510,6 +2566,8 @@ bool EnhanceGraph::createComputePasses()
         if(flowClaims_&&(!flowClaimPass_.loadShader("FlowClaim.dxil",cs)||!flowClaimPass_.create(context_.device(),cs,3,1,2)))return false;
         // FgDepth: 0 filled flow; 1 histogram, 2 peak, 3 depth (UAVs).
         if(fgDepth_&&(!fgDepthPass_.loadShader("FgDepth.dxil",cs)||!fgDepthPass_.create(context_.device(),cs,4,1,3)))return false;
+        // FgRepair: per generated slot 0 copy, 1 previous, 2 current, 3 motion; 4 output (UAV).
+        if(fgRepair_&&(!fgRepairPass_.loadShader("FgRepair.dxil",cs)||!fgRepairPass_.create(context_.device(),cs,kGeneratedPoolSlots*5,4,1,8,0,true)))return false;
     }
     // Stage-5 output stabiliser. Only allocated when the setting is non-zero:
     // a default session never pays for it and the dispatch is skipped below, so
@@ -3921,18 +3979,35 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                     tracker_.transition(list,fgFlowFilled_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     if(fgDepth_){
                         // Motion-layer depth: clear, accumulate, find the dominant (camera)
-                        // motion, then write depth. 5 flow pixels per bin covers +-160.
+                        // motion, then write depth. 8 flow pixels per bin covers +-256 (fast pans
+                        // reach ~180 flow pixels per frame at 2560x1440 flow).
                         tracker_.transition(list,fgDepthHistogram_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                         tracker_.transition(list,fgDepthPeak_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                         tracker_.transition(list,depthTex_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                         const UINT groups[4][2]={{(3*64+31)/32,(64+31)/32},{(nvofW_/4+31)/32,(nvofH_/4+31)/32},{1,1},{(workW_+31)/32,(workH_+31)/32}};
                         for(uint32_t mode=0;mode<4;++mode){
-                            const float dc[8]={uintBits(nvofW_),uintBits(nvofH_),uintBits(workW_),uintBits(workH_),uintBits(mode),5.f,.35f,.9f};
+                            const float dc[8]={uintBits(nvofW_),uintBits(nvofH_),uintBits(workW_),uintBits(workH_),uintBits(mode),fgDepthOracle_?-1.f:8.f,.35f,.9f};
                             fgDepthPass_.bind(list,dc,gpuHandleOf(fgDepthPass_,0).ptr,gpuHandleOf(fgDepthPass_,1).ptr);
                             list->Dispatch(groups[mode][0],groups[mode][1],1);
                             tracker_.uavBarrier(list,mode<2?fgDepthHistogram_.Get():mode==2?fgDepthPeak_.Get():depthTex_.Get());
                         }
                         tracker_.transition(list,depthTex_.Get(),D3D12_RESOURCE_STATE_COMMON);
+                        // Diagnostics: the record of a frame a few submissions back is read here
+                        // (persistently mapped; a torn read only affects one log line).
+                        if(fgDepthMapped_&&(++fgDepthFrames_%30)==0){
+                            const uint32_t* r=fgDepthMapped_;float dx=0,dy=0;std::memcpy(&dx,&r[0],4);std::memcpy(&dy,&r[1],4);
+                            const double front=100.0*double(r[4])/double(std::max<uint64_t>(1,uint64_t(workW_)*workH_));
+                            veyra::log::info("fg-depth",std::format("dominant=({:.1f},{:.1f}) flowpx peak={}/{} ({:.0f}%) front={:.1f}% of pixels",
+                                dx,dy,r[2],r[3],r[3]?100.0*r[2]/r[3]:0.0,front));
+                        }
+                        if(fgDepthReadback_){
+                            tracker_.transition(list,fgDepthPeak_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            D3D12_TEXTURE_COPY_LOCATION src{};src.pResource=fgDepthPeak_.Get();src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                            D3D12_TEXTURE_COPY_LOCATION dst{};dst.pResource=fgDepthReadback_.Get();dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                            dst.PlacedFootprint.Footprint={DXGI_FORMAT_R32_UINT,8,1,1,256};
+                            list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+                            tracker_.transition(list,fgDepthPeak_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        }
                     }
                     if(flowConsistency_)tracker_.transition(list,nvofReverseTex_.Get(),D3D12_RESOURCE_STATE_COMMON);
                 }
@@ -4834,6 +4909,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         tracker_.transition(flist,fgDisable_[parity].Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
         flist->CopyBufferRegion(fgDisableReadback_[generatedSlot].Get(),0,fgDisable_[parity].Get(),0,4);
         }
+        // Ghost repair (DLSS only): before the HUD passes, which composite onto the repaired frame.
+        if(fgRepair_&&!fsrFgBackend_&&!resetFg&&haveFlow)repairGenerated(flist,generatedSlot,parity,float(sub)/float(outputMultiplier));
         composeHudLock(flist,generatedSlot,resetFg?parity:1-parity,useNewerHud);
         if(!resetFg)composeHudProtect(flist,generatedSlot,parity,sub,outputMultiplier);
         composeExclusion(flist,generatedSlot+2,resetFg?parity:1-parity,false,true);
@@ -5319,7 +5396,10 @@ void EnhanceGraph::shutdown()
     residualRgba_.Reset();preSrProtectionRgba_.Reset();interNrProtectionRgba_.Reset();nrFlow_.Reset();baseFlow_.Reset();
     fgFlowRefined_.Reset();fgFlowFilled_.Reset();fgBaseFlow_.Reset();flowRefinePass_={};flowFillPass_={};fgFlowAdaptPass_={};flowRefine_=flowConsistency_=false;
     fgFlowClaims_.Reset();fgFlowAgreement_.Reset();flowClaimPass_={};flowClaims_=false;
+    if(fgDepthReadback_&&fgDepthMapped_)fgDepthReadback_->Unmap(0,nullptr);
+    fgDepthMapped_=nullptr;fgDepthReadback_.Reset();
     fgDepthHistogram_.Reset();fgDepthPeak_.Reset();fgDepthPass_={};fgDepth_=false;
+    fgRepairCopy_.Reset();fgRepairPass_={};fgRepair_=false;fgRepairDebug_=0;
     for(unsigned i=0;i<kGeneratedPoolSlots;++i){if(fgDisableMapped_[i]&&fgDisableReadback_[i]){D3D12_RANGE written{0,0};fgDisableReadback_[i]->Unmap(0,&written);}fgDisableMapped_[i]=nullptr;fgDisable_[i].Reset();fgDisableReadback_[i].Reset();generatedLeases_[i].reset();genFrame_[i].Reset();}for(auto& lease:realLeases_)lease.reset();fgDisableInit_.Reset();
     encPass_ = ComputePass{};
     blitPass_ = ComputePass{};hdrVideoSrPass_={};srPrescalePass_={};srResolvePass_={};firstSrRestorePass_={};

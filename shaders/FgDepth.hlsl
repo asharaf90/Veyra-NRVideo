@@ -24,7 +24,8 @@
 // peak resolves finer than one bin.
 Texture2D<float2> filled : register(t0);       // flow extent, current->previous flow pixels (FlowFill)
 RWTexture2D<uint> histogram : register(u0);    // 3*DIM x DIM
-RWTexture2D<uint> peak : register(u1);         // 4 x 1: asuint(x), asuint(y), peak samples, all samples
+RWTexture2D<uint> peak : register(u1);         // 8 x 1: asuint(x), asuint(y), peak samples, all samples,
+                                               // front pixels (mode 3), last frame's front pixels, 0, 0
 RWTexture2D<float> depth : register(u2);       // work extent
 
 cbuffer FgDepthConstants : register(b0)
@@ -55,6 +56,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
     if (mode == 0) {
         if (id.x < 3u * DIM && id.y < uint(DIM)) histogram[id.xy] = 0;
+        // Keep last frame's front count (5) for the sanity guard, then clear this frame's (4).
+        if (id.x == 0 && id.y == 0) { peak[uint2(5, 0)] = peak[uint2(4, 0)]; peak[uint2(4, 0)] = 0; }
         return;
     }
     if (mode == 1) {
@@ -116,13 +119,29 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     }
     // mode 3: depth per work pixel.
     if (id.x >= workW || id.y >= workH) return;
+    if (binSize < 0) {
+        // Diagnostic oracle (VEYRA_FG_DEPTH=2): a fixed upright ellipse where a third-person game
+        // keeps its character is near, everything else far. Answers one question only: does the
+        // interpolator use depth at all for this content?
+        const float2 uv = (float2(id.xy) + 0.5) / float2(workW, workH);
+        const float2 d = (uv - float2(0.40, 0.63)) / float2(0.085, 0.34);
+        depth[id.xy] = dot(d, d) <= 1.0 ? nearDepth : farDepth;
+        return;
+    }
     const float2 dominant = float2(asfloat(peak[uint2(0, 0)]), asfloat(peak[uint2(1, 0)]));
     const float peakSamples = float(peak[uint2(2, 0)]);
     const float allSamples = max(float(peak[uint2(3, 0)]), 1.0);
     // Without a clear dominant motion (busy scene, scene cut) keep the old flat depth.
-    const float reliable = saturate((peakSamples / allSamples - 0.12) / 0.13);
+    float reliable = saturate((peakSamples / allSamples - 0.12) / 0.13);
+    // A front layer is a minority by nature (a character, passers-by). When last frame put more
+    // than ~45% of the picture in front the dominant motion was not the background's: fade to flat.
+    const float lastFront = float(peak[uint2(5, 0)]) / max(float(workW) * float(workH), 1.0);
+    reliable *= saturate((0.60 - lastFront) / 0.15);
+    // Tolerance grows with the camera's speed: during a pan the background itself varies by tens
+    // of flow pixels across the screen (perspective, parallax); a tracked character does not move
+    // with it at all. At rest, only clear movers (more than a few pixels) count.
     const float speed = length(dominant);
-    const float lo = 1.5 + 0.10 * speed, hi = 2.5 * lo;
+    const float lo = 3.0 + 0.25 * speed, hi = 2.0 * lo;
     const float2 scale = float2(flowW, flowH) / float2(workW, workH);
     const int2 c = int2((float2(id.xy) + 0.5) * scale);
     // Soft layer edge: the average over the 3x3 flow pixels around this work pixel.
@@ -136,4 +155,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     }
     front = n > 0 ? front / n : 0;
     depth[id.xy] = lerp(farDepth, nearDepth, front * reliable);
+    // Diagnostics: count front pixels, one atomic per wave.
+    const uint frontLanes = WaveActiveCountBits(front * reliable > 0.5);
+    if (WaveIsFirstLane() && frontLanes > 0) InterlockedAdd(peak[uint2(4, 0)], frontLanes);
 }

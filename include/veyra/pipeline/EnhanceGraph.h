@@ -1018,9 +1018,17 @@ private:
     // motion are put in front, so DLSS FG dilates the front surface's vectors at outlines
     // instead of blending both layers. Only with flowRefine_ and the DLSS backend;
     // VEYRA_FG_DEPTH=0 restores the constant far depth.
-    bool fgDepth_=false;
-    ComPtr<ID3D12Resource> fgDepthHistogram_,fgDepthPeak_;
+    bool fgDepth_=false,fgDepthOracle_=false;
+    ComPtr<ID3D12Resource> fgDepthHistogram_,fgDepthPeak_,fgDepthReadback_;
+    const uint32_t* fgDepthMapped_=nullptr;   // persistently mapped readback (diagnostics log)
+    uint64_t fgDepthFrames_=0;
     ComputePass fgDepthPass_;
+    // Ghost repair after DLSS FG (FgRepair.hlsl): VEYRA_FG_REPAIR=0 off, 1 on (default),
+    // 2 shows the repair mask in magenta. Five heap slots per generated-frame slot.
+    bool fgRepair_=false;uint32_t fgRepairDebug_=0;
+    ComPtr<ID3D12Resource> fgRepairCopy_;
+    ComputePass fgRepairPass_;
+    void repairGenerated(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned parity,float t);
     uint64_t motionPreviousSource_[2]={},previousSource_=0;
     ComPtr<ID3D12Resource> proxyTex_;
     ComPtr<ID3D12Resource> neuralTex_;
