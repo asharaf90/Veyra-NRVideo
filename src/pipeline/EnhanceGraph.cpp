@@ -887,6 +887,10 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc)
     const bool occlusionCheck=flowRefine_&&!(GetEnvironmentVariableW(L"VEYRA_TEST_FLOW_CONSISTENCY",consistency,4)&&consistency[0]==L'0');
     flowConsistency_=occlusionCheck&&nvidiaFlow;
     flowClaims_=occlusionCheck&&fidelityFlow;
+    // Motion-layer depth for DLSS FG (replaces the constant far depth); VEYRA_FG_DEPTH=0 turns it off.
+    wchar_t fgDepthEnv[4]{};
+    fgDepth_=flowRefine_&&fgEnabled_&&desc_.frameGenerationBackend==engine::FrameGenerationBackend::Dlss&&
+        !(GetEnvironmentVariableW(L"VEYRA_FG_DEPTH",fgDepthEnv,4)&&fgDepthEnv[0]==L'0');
     uint64_t budget=0,usage=0;
     // Every NR layer allocates its own full set of textures, and a stabilised
     // layer adds two history/guide pairs on top. The stack is bounded (16 nodes),
@@ -1178,11 +1182,19 @@ bool EnhanceGraph::createResources()
             fgFlowAgreement_=makeTexture(context_.device(),nvofW_,nvofH_,DXGI_FORMAT_R16_FLOAT,true);
             if(!fgFlowClaims_||!fgFlowAgreement_)return false;
         }
+        if(fgDepth_){
+            // 64x64 bins x (count, sum x, sum y) and the 4-value peak record.
+            fgDepthHistogram_=makeTexture(context_.device(),3*64,64,DXGI_FORMAT_R32_UINT,true);
+            fgDepthPeak_=makeTexture(context_.device(),4,1,DXGI_FORMAT_R32_UINT,true);
+            if(!fgDepthHistogram_||!fgDepthPeak_)return false;
+        }
     }
     if(presentSinkFg()||(fgEnabled_&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Vfg))
         veyra::log::info("graph",std::format("{} FG motion: {}",presentSinkFg()?"present-sink":"graph",!desc_.fgUsesFlow()?"zero":flowConsistency_?"refined NVOF (FlowRefine+FlowFill, forward-backward)":
         flowClaims_?"refined FidelityFX (FlowRefine+FlowClaim+FlowFill)":!flowRefine_?"validated flow":
         desc_.opticalFlowBackend==engine::OpticalFlowBackend::AmdFidelityFx?"refined FidelityFX (FlowRefine+FlowFill)":"refined NVOF (FlowRefine+FlowFill)"));
+    if(fgEnabled_&&desc_.frameGenerationBackend==engine::FrameGenerationBackend::Dlss)
+        veyra::log::info("graph",std::format("FG depth: {}",fgDepth_?"motion layers (FgDepth)":"constant 0.9"));
     // Colour grade tables (v4): only allocated when the stage is enabled.
     colorActive_=desc_.color.enabled&&!desc_.nodeColor(0);
     if(colorActive_){
@@ -1250,7 +1262,7 @@ bool EnhanceGraph::createResources()
     }
     confTex_ = makeTexture(context_.device(), nvofW_, nvofH_, DXGI_FORMAT_R8_UNORM, true);
     flowTex_ = makeTexture(context_.device(), nvofW_, nvofH_, DXGI_FORMAT_R16G16_FLOAT, true);
-    depthTex_ = makeTexture(context_.device(), workW_, workH_, DXGI_FORMAT_R32_FLOAT, false);
+    depthTex_ = makeTexture(context_.device(), workW_, workH_, DXGI_FORMAT_R32_FLOAT, fgDepth_); // FgDepth writes it
     // Valid placeholder descriptors keep disabled FG inexpensive. Enabling it
     // is a graph rebuild, so no in-flight descriptor is resized in place.
     for(size_t i=0;i<kGeneratedPoolSlots;++i){
@@ -2496,6 +2508,8 @@ bool EnhanceGraph::createComputePasses()
         if(!flowRefinePass_.loadShader("FlowRefine.dxil",cs)||!flowRefinePass_.create(context_.device(),cs,6,5,1))return false;
         if(!flowFillPass_.loadShader("FlowFill.dxil",cs)||!flowFillPass_.create(context_.device(),cs,4,3,1))return false;
         if(flowClaims_&&(!flowClaimPass_.loadShader("FlowClaim.dxil",cs)||!flowClaimPass_.create(context_.device(),cs,3,1,2)))return false;
+        // FgDepth: 0 filled flow; 1 histogram, 2 peak, 3 depth (UAVs).
+        if(fgDepth_&&(!fgDepthPass_.loadShader("FgDepth.dxil",cs)||!fgDepthPass_.create(context_.device(),cs,4,1,3)))return false;
     }
     // Stage-5 output stabiliser. Only allocated when the setting is non-zero:
     // a default session never pays for it and the dispatch is skipped below, so
@@ -2716,6 +2730,12 @@ bool EnhanceGraph::createViews()
         makeUav(context_.device(),fgFlowFilled_.Get(),DXGI_FORMAT_R16G16_FLOAT,cpu(flowFillPass_,3));
         stagedSrv(fgFlowFilled_.Get(),DXGI_FORMAT_R16G16_FLOAT,fgFlowAdaptPass_,0);
         makeUav(context_.device(),fgBaseFlow_.Get(),DXGI_FORMAT_R16G16_FLOAT,cpu(fgFlowAdaptPass_,1));
+        if(fgDepth_){
+            stagedSrv(fgFlowFilled_.Get(),DXGI_FORMAT_R16G16_FLOAT,fgDepthPass_,0);
+            makeUav(context_.device(),fgDepthHistogram_.Get(),DXGI_FORMAT_R32_UINT,cpu(fgDepthPass_,1));
+            makeUav(context_.device(),fgDepthPeak_.Get(),DXGI_FORMAT_R32_UINT,cpu(fgDepthPass_,2));
+            makeUav(context_.device(),depthTex_.Get(),DXGI_FORMAT_R32_FLOAT,cpu(fgDepthPass_,3));
+        }
     }
     if(desc_.hdrWorking()&&videoSrInput_){
         stagedSrv(srcRgba_.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT,hdrVideoSrPass_,0);
@@ -3899,6 +3919,21 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                     list->Dispatch((nvofW_+15)/16,(nvofH_+15)/16,1);
                     tracker_.uavBarrier(list,fgFlowFilled_.Get());
                     tracker_.transition(list,fgFlowFilled_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    if(fgDepth_){
+                        // Motion-layer depth: clear, accumulate, find the dominant (camera)
+                        // motion, then write depth. 5 flow pixels per bin covers +-160.
+                        tracker_.transition(list,fgDepthHistogram_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        tracker_.transition(list,fgDepthPeak_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        tracker_.transition(list,depthTex_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        const UINT groups[4][2]={{(3*64+31)/32,(64+31)/32},{(nvofW_/4+31)/32,(nvofH_/4+31)/32},{1,1},{(workW_+31)/32,(workH_+31)/32}};
+                        for(uint32_t mode=0;mode<4;++mode){
+                            const float dc[8]={uintBits(nvofW_),uintBits(nvofH_),uintBits(workW_),uintBits(workH_),uintBits(mode),5.f,.35f,.9f};
+                            fgDepthPass_.bind(list,dc,gpuHandleOf(fgDepthPass_,0).ptr,gpuHandleOf(fgDepthPass_,1).ptr);
+                            list->Dispatch(groups[mode][0],groups[mode][1],1);
+                            tracker_.uavBarrier(list,mode<2?fgDepthHistogram_.Get():mode==2?fgDepthPeak_.Get():depthTex_.Get());
+                        }
+                        tracker_.transition(list,depthTex_.Get(),D3D12_RESOURCE_STATE_COMMON);
+                    }
                     if(flowConsistency_)tracker_.transition(list,nvofReverseTex_.Get(),D3D12_RESOURCE_STATE_COMMON);
                 }
                 tracker_.transition(list,nvofInA_.Get(),D3D12_RESOURCE_STATE_COMMON);
@@ -5284,6 +5319,7 @@ void EnhanceGraph::shutdown()
     residualRgba_.Reset();preSrProtectionRgba_.Reset();interNrProtectionRgba_.Reset();nrFlow_.Reset();baseFlow_.Reset();
     fgFlowRefined_.Reset();fgFlowFilled_.Reset();fgBaseFlow_.Reset();flowRefinePass_={};flowFillPass_={};fgFlowAdaptPass_={};flowRefine_=flowConsistency_=false;
     fgFlowClaims_.Reset();fgFlowAgreement_.Reset();flowClaimPass_={};flowClaims_=false;
+    fgDepthHistogram_.Reset();fgDepthPeak_.Reset();fgDepthPass_={};fgDepth_=false;
     for(unsigned i=0;i<kGeneratedPoolSlots;++i){if(fgDisableMapped_[i]&&fgDisableReadback_[i]){D3D12_RANGE written{0,0};fgDisableReadback_[i]->Unmap(0,&written);}fgDisableMapped_[i]=nullptr;fgDisable_[i].Reset();fgDisableReadback_[i].Reset();generatedLeases_[i].reset();genFrame_[i].Reset();}for(auto& lease:realLeases_)lease.reset();fgDisableInit_.Reset();
     encPass_ = ComputePass{};
     blitPass_ = ComputePass{};hdrVideoSrPass_={};srPrescalePass_={};srResolvePass_={};firstSrRestorePass_={};

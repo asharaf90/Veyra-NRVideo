@@ -1014,6 +1014,13 @@ private:
     // for the forward-backward check (same VEYRA_TEST_FLOW_CONSISTENCY switch).
     bool flowClaims_=false;
     ComPtr<ID3D12Resource> fgFlowClaims_,fgFlowAgreement_;
+    // Motion-layer depth for DLSS FG (FgDepth.hlsl): pixels leaving the frame's dominant
+    // motion are put in front, so DLSS FG dilates the front surface's vectors at outlines
+    // instead of blending both layers. Only with flowRefine_ and the DLSS backend;
+    // VEYRA_FG_DEPTH=0 restores the constant far depth.
+    bool fgDepth_=false;
+    ComPtr<ID3D12Resource> fgDepthHistogram_,fgDepthPeak_;
+    ComputePass fgDepthPass_;
     uint64_t motionPreviousSource_[2]={},previousSource_=0;
     ComPtr<ID3D12Resource> proxyTex_;
     ComPtr<ID3D12Resource> neuralTex_;
