@@ -1026,6 +1026,10 @@ private:
     // Ghost repair after DLSS FG (FgRepair.hlsl): VEYRA_FG_REPAIR=0 off, 1 on (default),
     // 2 shows the repair mask in magenta. Five heap slots per generated-frame slot.
     bool fgRepair_=false;uint32_t fgRepairDebug_=0;
+    // Pan guard: during fast camera pans DLSS FG frames are replaced by the nearest real frame
+    // (FgDepth mode 4 measures the smoothed mean flow speed). VEYRA_FG_PANGUARD=0 off, =N starts
+    // at N flow pixels per frame (full at 1.5 N); default 60. fgStats_: the FgDepth pass runs.
+    bool fgPanGuard_=false,fgStats_=false;float fgPanLo_=60.f,fgPanHi_=90.f;
     ComPtr<ID3D12Resource> fgRepairCopy_;
     ComputePass fgRepairPass_;
     void repairGenerated(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned parity,float t);

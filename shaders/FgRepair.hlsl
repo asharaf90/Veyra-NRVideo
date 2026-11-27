@@ -18,6 +18,7 @@ Texture2D<float4> generated : register(t0);  // copy of the DLSS FG output
 Texture2D<float4> previousFrame : register(t1);
 Texture2D<float4> currentFrame : register(t2);
 Texture2D<float2> motion : register(t3);     // work extent, current->previous pixels
+Texture2D<uint> panRecord : register(t4);    // FgDepth's 16-value record; (11,0) = asuint(pan guard 0..1)
 RWTexture2D<float4> output : register(u0);   // the generated frame (written in place)
 SamplerState pointClamp : register(s0);
 SamplerState linearClamp : register(s1);
@@ -31,7 +32,7 @@ cbuffer FgRepairConstants : register(b0)
     float devHi;      // ... and fully at this distance
     float agreeLo;    // candidates closer than this agree fully
     float agreeHi;    // ... and not at all from this distance
-    uint debug;       // 1: show the repair mask in magenta instead of repairing
+    uint flags;       // 1: show the repair mask in magenta, 2: repair on, 4: pan guard on
 };
 
 float3 clampedColour(float4 c) { return saturate(c.rgb); }
@@ -59,12 +60,20 @@ void main(uint3 id : SV_DispatchThreadID)
     // areas keep the interpolator's output (tested 2026-11-27: repairing them with the warped
     // candidates smeared low-texture background such as building fronts).
     const float still = 1.0 - smoothstep(2.0, 6.0, length(v));
-    const float w = agreement * deviation * still;
+    const float w = (flags & 3u) != 0 ? agreement * deviation * still : 0.0;
 
-    if (debug != 0) {
-        output[id.xy] = float4(lerp(g.rgb, float3(1, 0, 1) * max(max(g.r, g.g), max(g.b, 0.25)), w), g.a);
+    // Pan guard: during fast camera pans the interpolated frame is replaced by the nearest real
+    // frame (unwarped), i.e. the pan plays at the source rate without bending or ghosting.
+    // t < 0.5 repeats the previous frame, t >= 0.5 shows the current one early: an even cadence.
+    const float guard = (flags & 4u) != 0 ? saturate(asfloat(panRecord[uint2(11, 0)])) : 0.0;
+    const float4 nearest = t < 0.5 ? previousFrame[id.xy] : currentFrame[id.xy];
+
+    if ((flags & 1u) != 0) {
+        const float3 tinted = lerp(g.rgb, float3(1, 0, 1) * max(max(g.r, g.g), max(g.b, 0.25)), w);
+        output[id.xy] = float4(lerp(tinted, float3(0, 1, 1) * max(max(g.r, g.g), max(g.b, 0.25)), guard * 0.5), g.a);
         return;
     }
     const float3 agreed = lerp(rawPrevious.rgb, rawCurrent.rgb, t);
-    output[id.xy] = float4(lerp(g.rgb, agreed, w), g.a);
+    const float3 repaired = lerp(g.rgb, agreed, w);
+    output[id.xy] = float4(lerp(repaired, nearest.rgb, guard), g.a);
 }

@@ -24,8 +24,10 @@
 // peak resolves finer than one bin.
 Texture2D<float2> filled : register(t0);       // flow extent, current->previous flow pixels (FlowFill)
 RWTexture2D<uint> histogram : register(u0);    // 3*DIM x DIM
-RWTexture2D<uint> peak : register(u1);         // 8 x 1: asuint(x), asuint(y), peak samples, all samples,
-                                               // front pixels (mode 3), last frame's front pixels, 0, 0
+RWTexture2D<uint> peak : register(u1);         // 16 x 1: asuint(x), asuint(y), peak samples, all samples,
+                                               // front pixels (mode 3), last frame's front pixels, 0, 0,
+                                               // 8 sum |v| x4, 9 samples, 10 asuint(smoothed mean speed),
+                                               // 11 asuint(pan guard 0..1) (mode 4, read by FgRepair)
 RWTexture2D<float> depth : register(u2);       // work extent
 
 cbuffer FgDepthConstants : register(b0)
@@ -57,7 +59,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     if (mode == 0) {
         if (id.x < 3u * DIM && id.y < uint(DIM)) histogram[id.xy] = 0;
         // Keep last frame's front count (5) for the sanity guard, then clear this frame's (4).
-        if (id.x == 0 && id.y == 0) { peak[uint2(5, 0)] = peak[uint2(4, 0)]; peak[uint2(4, 0)] = 0; }
+        if (id.x == 0 && id.y == 0) {
+            peak[uint2(5, 0)] = peak[uint2(4, 0)]; peak[uint2(4, 0)] = 0;
+            peak[uint2(8, 0)] = 0; peak[uint2(9, 0)] = 0;
+        }
         return;
     }
     if (mode == 1) {
@@ -65,6 +70,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         if (q.x >= flowW || q.y >= flowH) return;
         const float2 v = filled[q];
         if (!usable(v)) return;
+        // Mean motion magnitude for the pan guard: one atomic pair per wave.
+        const uint speedSum = WaveActiveSum(uint(round(min(length(v), 1024.0) * 4.0)));
+        const uint speedCount = WaveActiveCountBits(true);
+        if (WaveIsFirstLane()) {
+            InterlockedAdd(peak[uint2(8, 0)], speedSum);
+            InterlockedAdd(peak[uint2(9, 0)], speedCount);
+        }
         const int2 b = binOf(v);
         InterlockedAdd(histogram[uint2(b.x, b.y)], 1u);
         InterlockedAdd(histogram[uint2(b.x + DIM, b.y)], uint(int(round(v.x * SUM_SCALE))));
@@ -115,6 +127,19 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         peak[uint2(1, 0)] = asuint(dominant.y);
         peak[uint2(2, 0)] = uint(n);
         peak[uint2(3, 0)] = sharedCount[0];
+        return;
+    }
+    if (mode == 4) {
+        // Pan guard: mean flow speed, smoothed over real frames, mapped to 0..1 between
+        // nearDepth (start) and farDepth (full) flow pixels per frame. Reuses those two constants.
+        if (id.x == 0 && id.y == 0) {
+            const float n = float(peak[uint2(9, 0)]);
+            const float speed = n > 0 ? float(peak[uint2(8, 0)]) * 0.25 / n : 0.0;
+            const float previous = asfloat(peak[uint2(10, 0)]);
+            const float smoothed = (previous == previous && previous >= 0.0) ? lerp(previous, speed, 0.5) : speed;
+            peak[uint2(10, 0)] = asuint(smoothed);
+            peak[uint2(11, 0)] = asuint(smoothstep(nearDepth, farDepth, smoothed));
+        }
         return;
     }
     // mode 3: depth per work pixel.
