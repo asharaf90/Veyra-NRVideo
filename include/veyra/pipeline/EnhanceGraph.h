@@ -43,6 +43,8 @@
 #include "veyra/pipeline/GpuPassUtils.h"
 #include "veyra/core/SceneCadenceAnalyzer.h"
 #include "veyra/pipeline/FrameBatch.h"
+#include "veyra/ngx/DlssFgCamera.h"
+#include "veyra/Result.h"
 #include "veyra/engine/EnhancementSettings.h"
 #include "veyra/engine/ContentCadence.h"
 #include "veyra/diagnostics/GpuTimer.h"
@@ -578,6 +580,11 @@ struct EnhanceGraphDesc {
     ID3D12Resource* srMotionProbe = nullptr;
     // Same borrowed diagnostic contract as srMotionProbe, for FG only.
     ID3D12Resource* fgMotionProbe = nullptr;
+    // Diagnostic (tests): DLSS FG camera and depth instead of the stationary synthetic camera
+    // and constant depth. fgDepthProbe: working-extent R32_FLOAT, NDC depth, ready in SRV state,
+    // borrowed like fgMotionProbe. fgCameraProbe is read at every Evaluate (caller updates it).
+    const ngx::DlssFgCamera* fgCameraProbe = nullptr;
+    ID3D12Resource* fgDepthProbe = nullptr;
     // Optional preview-only, bounded actual-size pool on this same snippet
     // session. Admission stays at the normal-load configurations measured.
     std::optional<uint32_t> nrAutoPoolLayer;
@@ -1034,6 +1041,18 @@ private:
     // (FgDepth mode 4 measures the smoothed mean flow speed). VEYRA_FG_PANGUARD=0 off, =N starts
     // at N flow pixels per frame (full at 1.5 N); default 60. fgStats_: the FgDepth pass runs.
     bool fgPanGuard_=false,fgStats_=false;float fgPanLo_=60.f,fgPanHi_=90.f;
+    // Camera-aligned DLSS FG (FgAlign.hlsl, VEYRA_FG_ALIGN=1): per real frame an affine camera fit
+    // from fgBaseFlow_, the previous frame warped into the current view and fed to DLSS FG with
+    // reset, then the real frame; each generated frame is moved back by its share of the camera
+    // motion and on-screen-still pixels come from the real frames. DLSS frame ids then count every
+    // backbuffer DLSS FG receives (fgDlssFrameId_).
+    bool fgAlign_=false;bool fgAlignPrimed_=false;
+    uint64_t fgDlssFrameId_=0,fgAlignUses_=0;
+    ComPtr<ID3D12Resource> fgAlignFit_,fgAlignPrevious_,fgAlignScratch_,fgAlignCopy_,fgAlignReadback_;
+    const uint32_t* fgAlignMapped_=nullptr;
+    ComputePass fgAlignPass_;
+    bool alignPrime(ID3D12GraphicsCommandList* list,unsigned parity,uint32_t fgCalls,veyra::Status& st);
+    void alignUnshift(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned parity,float t);
     ComPtr<ID3D12Resource> fgRepairCopy_;
     ComputePass fgRepairPass_;
     void repairGenerated(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned parity,float t);

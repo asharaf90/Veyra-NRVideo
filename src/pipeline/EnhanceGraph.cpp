@@ -904,6 +904,10 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc)
     fgPanLo_=60.f;if(panSet){const float lo=float(_wtof(panEnv));if(lo>=5.f&&lo<=1000.f)fgPanLo_=lo;}
     fgPanHi_=fgPanLo_*1.5f;
     fgStats_=fgDepth_||fgPanGuard_;
+    wchar_t alignEnv[4]{};
+    fgAlign_=flowRefine_&&fgEnabled_&&desc_.frameGenerationBackend==engine::FrameGenerationBackend::Dlss&&
+        GetEnvironmentVariableW(L"VEYRA_FG_ALIGN",alignEnv,4)&&alignEnv[0]==L'1';
+    fgDlssFrameId_=0;fgAlignUses_=0;fgAlignPrimed_=false;
     uint64_t budget=0,usage=0;
     // Every NR layer allocates its own full set of textures, and a stabilised
     // layer adds two history/guide pairs on top. The stack is bounded (16 nodes),
@@ -1297,6 +1301,19 @@ bool EnhanceGraph::createResources()
         if(!genFrame_[i])return false;
     }
     if(fgRepair_||fgPanGuard_){fgRepairCopy_=makeTexture(context_.device(),workW_,workH_,outputFormat(),false);if(!fgRepairCopy_)return false;}
+    if(fgAlign_){
+        fgAlignFit_=makeTexture(context_.device(),16,1,DXGI_FORMAT_R32_UINT,true);
+        fgAlignPrevious_=makeTexture(context_.device(),workW_,workH_,outputFormat(),true);
+        fgAlignScratch_=makeTexture(context_.device(),workW_,workH_,outputFormat(),true);
+        fgAlignCopy_=makeTexture(context_.device(),workW_,workH_,outputFormat(),false);
+        if(!fgAlignFit_||!fgAlignPrevious_||!fgAlignScratch_||!fgAlignCopy_)return false;
+        D3D12_RESOURCE_DESC bd{};bd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;bd.Width=256;bd.Height=1;bd.DepthOrArraySize=1;bd.MipLevels=1;bd.SampleDesc.Count=1;bd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_READBACK;
+        if(FAILED(context_.device()->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&fgAlignReadback_))))return false;
+        void* mapped=nullptr;D3D12_RANGE whole{0,256};
+        if(FAILED(fgAlignReadback_->Map(0,&whole,&mapped))||!mapped)return false;
+        fgAlignMapped_=static_cast<const uint32_t*>(mapped);
+    }
     nrZeroMotion_ = makeTexture(context_.device(), workW_, workH_, DXGI_FORMAT_R16G16_FLOAT, false);
     nrZeroDepth_ = makeTexture(context_.device(), workW_, workH_, DXGI_FORMAT_R32_FLOAT, false);
     // Test-only grid override for flow-quality experiments (1/2/4 per the caps list).
@@ -1876,6 +1893,115 @@ void EnhanceGraph::repairGenerated(ID3D12GraphicsCommandList* list,unsigned gene
     const float c[8]={uintBits(workW_),uintBits(workH_),t,.05f,.12f,.03f,.08f,uintBits(flags)};
     fgRepairPass_.bind(list,c,gpuHandleOf(fgRepairPass_,base).ptr,gpuHandleOf(fgRepairPass_,base+5).ptr);
     list->Dispatch((workW_+15)/16,(workH_+15)/16,1);
+    tracker_.uavBarrier(list,gen);
+}
+
+bool EnhanceGraph::alignPrime(ID3D12GraphicsCommandList* list,unsigned parity,uint32_t fgCalls,Status& st){
+    if(!fgAlign_||!fgBackend_||!fgBaseFlow_||!fgAlignFit_)return false;
+    ID3D12Resource* previous=fgInput(1-parity);
+    ID3D12Resource* current=fgInput(parity);
+    if(!previous||!current)return false;
+    tracker_.transition(list,fgBaseFlow_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker_.transition(list,previous,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker_.transition(list,current,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker_.transition(list,fgAlignFit_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    tracker_.transition(list,fgAlignPrevious_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // Rotating descriptor region (8 deep) so a region is never rewritten while in flight.
+    const UINT base=(kGeneratedPoolSlots+UINT(fgAlignUses_++%8))*6;
+    auto viewFormat=[](DXGI_FORMAT f){
+        switch(f){case DXGI_FORMAT_R10G10B10A2_TYPELESS:return DXGI_FORMAT_R10G10B10A2_UNORM;case DXGI_FORMAT_R8G8B8A8_TYPELESS:return DXGI_FORMAT_R8G8B8A8_UNORM;
+                  case DXGI_FORMAT_B8G8R8A8_TYPELESS:return DXGI_FORMAT_B8G8R8A8_UNORM;case DXGI_FORMAT_R16G16B16A16_TYPELESS:return DXGI_FORMAT_R16G16B16A16_FLOAT;default:return f;}};
+    auto stage=[&](ID3D12Resource* r,DXGI_FORMAT f,UINT slot){
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};d.Format=f;d.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;d.Texture2D.MipLevels=1;
+        stager_.stageSrv(r,&d,fgAlignPass_.heap.Get(),base+slot);};
+    stage(fgBaseFlow_.Get(),DXGI_FORMAT_R16G16_FLOAT,0);
+    stage(previous,viewFormat(previous->GetDesc().Format),1);
+    stage(current,viewFormat(current->GetDesc().Format),2);
+    stage(current,viewFormat(current->GetDesc().Format),3);
+    makeUav(context_.device(),fgAlignFit_.Get(),DXGI_FORMAT_R32_UINT,cpuHandleOf(fgAlignPass_,base+4));
+    makeUav(context_.device(),fgAlignPrevious_.Get(),outputFormat(),cpuHandleOf(fgAlignPass_,base+5));
+    // Robust affine fit: unweighted start, then Cauchy re-weighting at 64, 16 and 6 px.
+    const float sigmas[4]={0.f,64.f,16.f,6.f};
+    for(uint32_t it=0;it<4;++it){
+        const float c[8]={uintBits(workW_),uintBits(workH_),uintBits(0),uintBits(it),sigmas[it],0.f,0.f,0.f};
+        fgAlignPass_.bind(list,c,gpuHandleOf(fgAlignPass_,base).ptr,gpuHandleOf(fgAlignPass_,base+4).ptr);
+        list->Dispatch(1,1,1);
+        tracker_.uavBarrier(list,fgAlignFit_.Get());
+    }
+    {
+        const float c[8]={uintBits(workW_),uintBits(workH_),uintBits(1),0.f,0.f,0.f,0.f,0.f};
+        fgAlignPass_.bind(list,c,gpuHandleOf(fgAlignPass_,base).ptr,gpuHandleOf(fgAlignPass_,base+4).ptr);
+        list->Dispatch((workW_+31)/32,(workH_+31)/32,1);
+        tracker_.uavBarrier(list,fgAlignPrevious_.Get());
+    }
+    // Diagnostics: the fit of a frame a few submissions back, logged about once a second.
+    if(fgAlignMapped_&&(fgAlignUses_%30)==0){
+        const uint32_t* r=fgAlignMapped_;float a[6]{},n=0,mean=0;
+        for(int i=0;i<6;++i)std::memcpy(&a[i],&r[i],4);std::memcpy(&n,&r[7],4);std::memcpy(&mean,&r[8],4);
+        const float half=float(workW_)*.5f;
+        veyra::log::info("fg-align",std::format("valid={} samples={:.0f} shift=({:.1f},{:.1f})px meanCamera={:.1f}px J=[{:.3f} {:.3f}; {:.3f} {:.3f}]",
+            r[6],n,a[2]*half,a[5]*half,mean,a[0],a[1],a[3],a[4]));
+    }
+    if(fgAlignReadback_){
+        tracker_.transition(list,fgAlignFit_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION src{};src.pResource=fgAlignFit_.Get();src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        D3D12_TEXTURE_COPY_LOCATION dst{};dst.pResource=fgAlignReadback_.Get();dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Footprint={DXGI_FORMAT_R32_UINT,16,1,1,256};
+        list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+        tracker_.transition(list,fgAlignFit_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    // Prime DLSS FG: the aligned previous frame becomes its history (reset), so the next
+    // Evaluate with the real frame interpolates a pair whose background is still.
+    tracker_.transition(list,fgAlignPrevious_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker_.transition(list,fgAlignScratch_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    tracker_.transition(list,depthTex_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker_.transition(list,nrZeroMotion_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ngx::DlssFgBackend::EvalDesc fe{};
+    fe.hdr=hdr10Output();fe.backbuffer=fgAlignPrevious_.Get();fe.depth=depthTex_.Get();fe.mvecs=nrZeroMotion_.Get();
+    fe.outputInterpolated=fgAlignScratch_.Get();fe.outputDisableInterpolation=nullptr;fe.reset=true;
+    fe.multiFrameCount=std::max<uint32_t>(1,fgCalls);fe.multiFrameIndex=1;fe.frameId=++fgDlssFrameId_;
+    fe.mvecScaleX=fe.mvecScaleY=1.0f;
+    if(!fgBackend_->evaluate(list,ngxParams_,fe,st))return false;
+    tracker_.uavBarrier(list,fgAlignScratch_.Get());
+    tracker_.transition(list,fgAlignPrevious_.Get(),D3D12_RESOURCE_STATE_COMMON);
+    tracker_.transition(list,fgAlignScratch_.Get(),D3D12_RESOURCE_STATE_COMMON);
+    tracker_.transition(list,depthTex_.Get(),D3D12_RESOURCE_STATE_COMMON);
+    return true;
+}
+
+void EnhanceGraph::alignUnshift(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned parity,float t){
+    if(!fgAlign_||!fgAlignCopy_||generatedSlot>=kGeneratedPoolSlots)return;
+    ID3D12Resource* gen=genFrame_[generatedSlot].Get();
+    ID3D12Resource* previous=fgInput(1-parity);
+    ID3D12Resource* current=fgInput(parity);
+    if(!gen||!previous||!current)return;
+    tracker_.transition(list,gen,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    tracker_.transition(list,fgAlignCopy_.Get(),D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyResource(fgAlignCopy_.Get(),gen);
+    tracker_.transition(list,fgAlignCopy_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker_.transition(list,fgBaseFlow_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker_.transition(list,previous,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker_.transition(list,current,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker_.transition(list,fgAlignFit_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    tracker_.transition(list,gen,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    const UINT base=generatedSlot*6;
+    auto viewFormat=[](DXGI_FORMAT f){
+        switch(f){case DXGI_FORMAT_R10G10B10A2_TYPELESS:return DXGI_FORMAT_R10G10B10A2_UNORM;case DXGI_FORMAT_R8G8B8A8_TYPELESS:return DXGI_FORMAT_R8G8B8A8_UNORM;
+                  case DXGI_FORMAT_B8G8R8A8_TYPELESS:return DXGI_FORMAT_B8G8R8A8_UNORM;case DXGI_FORMAT_R16G16B16A16_TYPELESS:return DXGI_FORMAT_R16G16B16A16_FLOAT;default:return f;}};
+    auto stage=[&](ID3D12Resource* r,DXGI_FORMAT f,UINT slot){
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};d.Format=f;d.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;d.Texture2D.MipLevels=1;
+        stager_.stageSrv(r,&d,fgAlignPass_.heap.Get(),base+slot);};
+    stage(fgBaseFlow_.Get(),DXGI_FORMAT_R16G16_FLOAT,0);
+    stage(previous,viewFormat(previous->GetDesc().Format),1);
+    stage(current,viewFormat(current->GetDesc().Format),2);
+    stage(fgAlignCopy_.Get(),viewFormat(fgAlignCopy_->GetDesc().Format),3);
+    makeUav(context_.device(),fgAlignFit_.Get(),DXGI_FORMAT_R32_UINT,cpuHandleOf(fgAlignPass_,base+4));
+    makeUav(context_.device(),gen,outputFormat(),cpuHandleOf(fgAlignPass_,base+5));
+    const float c[8]={uintBits(workW_),uintBits(workH_),uintBits(2),0.f,0.f,t,uintBits(1u),0.f};
+    fgAlignPass_.bind(list,c,gpuHandleOf(fgAlignPass_,base).ptr,gpuHandleOf(fgAlignPass_,base+4).ptr);
+    list->Dispatch((workW_+31)/32,(workH_+31)/32,1);
     tracker_.uavBarrier(list,gen);
 }
 
@@ -2595,6 +2721,9 @@ bool EnhanceGraph::createComputePasses()
         if(fgStats_&&(!fgDepthPass_.loadShader("FgDepth.dxil",cs)||!fgDepthPass_.create(context_.device(),cs,4,1,3)))return false;
         // FgRepair: per generated slot 0 copy, 1 previous, 2 current, 3 motion, 4 pan record; 5 output (UAV).
         if((fgRepair_||fgPanGuard_)&&(!fgRepairPass_.loadShader("FgRepair.dxil",cs)||!fgRepairPass_.create(context_.device(),cs,kGeneratedPoolSlots*6,5,1,8,0,true)))return false;
+        // FgAlign: 6 slots per region (4 SRV + 2 UAV); regions 0..slots-1 for generated frames,
+        // then 8 rotating regions for the per-real-frame fit and warp.
+        if(fgAlign_&&(!fgAlignPass_.loadShader("FgAlign.dxil",cs)||!fgAlignPass_.create(context_.device(),cs,(kGeneratedPoolSlots+8)*6,4,2,8,0,true)))return false;
     }
     // Stage-5 output stabiliser. Only allocated when the setting is non-zero:
     // a default session never pays for it and the dispatch is skipped below, so
@@ -4812,6 +4941,17 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         }else{veyra::log::warn("neuflow","run failed; back to optical-flow motion");neuFlow_.reset();}
     }
 
+    // Camera-aligned DLSS FG: prime DLSS FG with the previous frame warped into this view (reset),
+    // so the Evaluate calls below interpolate a pair whose background is still.
+    bool fgAligned=false;
+    if(fgAlign_&&runFg&&!resetFg&&haveFlow&&fgBaseFlow_&&!fsrFgBackend_&&!amfFrc_&&!rife_&&!vfgBackend_&&fgCreated()){
+        auto* alist=ring_->acquireNext(slot,st);if(!alist)return false;
+        fgAligned=alignPrime(alist,parity,fgCalls,st);
+        if(!submitGraph(slot))return false;
+        if(!fgAligned){veyra::log::warn("fg-align","prime failed; camera alignment off");fgAlign_=false;}
+        else if(!fgAlignPrimed_){fgAlignPrimed_=true;veyra::log::info("fg-align","camera-aligned DLSS FG active");}
+    }
+
     // FG reads enhanced SDR color, not the pre-NR guidance input.
     if (runFg && fgCreated()) {
       for(uint32_t sub=1;sub<=fgCalls;++sub){
@@ -4918,11 +5058,13 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         tracker_.transition(flist,fgDisable_[parity].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
         ngx::DlssFgBackend::EvalDesc fe{};
-        fe.hdr=hdr10Output();fe.backbuffer=fgFrame; fe.depth=depthTex_.Get(); fe.mvecs=motion;
+        fe.hdr=hdr10Output();fe.backbuffer=fgFrame; fe.depth=desc_.fgDepthProbe?desc_.fgDepthProbe:depthTex_.Get(); fe.mvecs=motion;
+        fe.camera=desc_.fgCameraProbe;   // diagnostic real camera; null = stationary synthetic camera
         fe.outputInterpolated=genFrame_[generatedSlot].Get(); fe.reset=resetFg;
         fe.outputDisableInterpolation=fgDisable_[parity].Get();
         fe.multiFrameCount=fgCalls;fe.multiFrameIndex=sub;
-        fe.frameId=realFrameIndex_+1;
+        if(fgAlign_){if(sub==1)++fgDlssFrameId_;fe.frameId=fgDlssFrameId_;}   // primes take ids too
+        else fe.frameId=realFrameIndex_+1;
         // ANR consumes current->previous pixel motion directly. NVIDIA DLSSG
         // consumes normalized reverse motion. Verified against exact translated
         // image truth; keep this conversion at the consumer, not in shared flow.
@@ -4964,7 +5106,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         flist->CopyBufferRegion(fgDisableReadback_[generatedSlot].Get(),0,fgDisable_[parity].Get(),0,4);
         }
         // Ghost repair (DLSS only): before the HUD passes, which composite onto the repaired frame.
-        if((fgRepair_||fgPanGuard_)&&!fsrFgBackend_&&!resetFg&&haveFlow)repairGenerated(flist,generatedSlot,parity,float(sub)/float(outputMultiplier));
+        if(fgAligned)alignUnshift(flist,generatedSlot,parity,float(sub)/float(outputMultiplier));
+        else if((fgRepair_||fgPanGuard_)&&!fsrFgBackend_&&!resetFg&&haveFlow)repairGenerated(flist,generatedSlot,parity,float(sub)/float(outputMultiplier));
         composeHudLock(flist,generatedSlot,resetFg?parity:1-parity,useNewerHud);
         if(!resetFg)composeHudProtect(flist,generatedSlot,parity,sub,outputMultiplier);
         composeExclusion(flist,generatedSlot+2,resetFg?parity:1-parity,false,true);
@@ -5455,6 +5598,9 @@ void EnhanceGraph::shutdown()
     fgDepthMapped_=nullptr;fgDepthReadback_.Reset();
     fgDepthHistogram_.Reset();fgDepthPeak_.Reset();fgDepthPass_={};fgDepth_=false;fgStats_=fgPanGuard_=false;
     fgRepairCopy_.Reset();fgRepairPass_={};fgRepair_=false;fgRepairDebug_=0;
+    if(fgAlignReadback_&&fgAlignMapped_)fgAlignReadback_->Unmap(0,nullptr);
+    fgAlignMapped_=nullptr;fgAlignReadback_.Reset();
+    fgAlignFit_.Reset();fgAlignPrevious_.Reset();fgAlignScratch_.Reset();fgAlignCopy_.Reset();fgAlignPass_={};fgAlign_=false;fgAlignPrimed_=false;
     for(unsigned i=0;i<kGeneratedPoolSlots;++i){if(fgDisableMapped_[i]&&fgDisableReadback_[i]){D3D12_RANGE written{0,0};fgDisableReadback_[i]->Unmap(0,&written);}fgDisableMapped_[i]=nullptr;fgDisable_[i].Reset();fgDisableReadback_[i].Reset();generatedLeases_[i].reset();genFrame_[i].Reset();}for(auto& lease:realLeases_)lease.reset();fgDisableInit_.Reset();
     encPass_ = ComputePass{};
     blitPass_ = ComputePass{};hdrVideoSrPass_={};srPrescalePass_={};srResolvePass_={};firstSrRestorePass_={};

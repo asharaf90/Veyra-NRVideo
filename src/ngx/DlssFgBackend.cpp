@@ -403,6 +403,29 @@ bool DlssFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     optParams.colorBuffersHDR = desc.hdr ? 1u : 0u; // HDR10 / RGB10 contract
     optParams.depthInverted = 0;
     optParams.cameraMotionIncluded = 1;
+    if (const DlssFgCamera* cam = desc.camera) {
+        // A real camera (diagnostic): matrices, basis and position as a game would pass them.
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) {
+                optParams.cameraViewToClip[r][c] = cam->viewToClip[r][c];
+                optParams.clipToCameraView[r][c] = cam->clipToView[r][c];
+                optParams.clipToPrevClip[r][c] = cam->clipToPrevClip[r][c];
+                optParams.prevClipToClip[r][c] = cam->prevClipToClip[r][c];
+            }
+        for (int i = 0; i < 3; ++i) {
+            optParams.cameraPos[i] = cam->position[i];
+            optParams.cameraUp[i] = cam->up[i];
+            optParams.cameraRight[i] = cam->right[i];
+            optParams.cameraFwd[i] = cam->forward[i];
+        }
+        optParams.cameraNear = cam->nearPlane;
+        optParams.cameraFar = cam->farPlane;
+        optParams.cameraFOV = cam->fovY;
+        optParams.cameraMotionIncluded = cam->motionIncluded ? 1u : 0u;
+        optParams.minRelativeLinearDepthObjectSeparation = cam->minObjectSeparation;
+        params->Set(NVSDK_NGX_DLSSG_Parameter_LinearizedDepth_Scale, cam->linearDepthScale);
+        params->Set(NVSDK_NGX_DLSSG_Parameter_LinearizedDepth_NearFarPartition, cam->nearFarPartition);
+    }
     optParams.reset = desc.reset ? 1u : 0u;
     optParams.automodeOverrideReset = 0;
     optParams.notRenderingGameFrames = 0;

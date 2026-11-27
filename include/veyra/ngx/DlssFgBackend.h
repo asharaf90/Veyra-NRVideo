@@ -26,6 +26,7 @@
 #include <string>
 
 #include "veyra/Result.h"
+#include "veyra/ngx/DlssFgCamera.h"
 
 namespace veyra::ngx {
 
@@ -80,6 +81,8 @@ public:
         float mvecScaleX;                        // convention under test (Playbook 14.2)
         float mvecScaleY;
         uint32_t multiFrameCount=1,multiFrameIndex=1;
+        // Optional real camera (default: the stationary synthetic camera, all motion in mvecs).
+        const DlssFgCamera* camera=nullptr;
     };
 
     // Queries FrameGeneration capability through NVSDK_NGX_GetCapabilityParameters.

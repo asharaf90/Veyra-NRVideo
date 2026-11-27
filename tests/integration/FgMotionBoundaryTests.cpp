@@ -1,4 +1,4 @@
-// J0 for the "jelly" field report (2026-10-12): how much of the wobble around a
+﻿// J0 for the "jelly" field report (2026-10-12): how much of the wobble around a
 // foreground silhouette comes from the motion vectors frame generation receives?
 // Synthetic 4K third-person scenes with exact mid-frame ground truth run through the
 // product EnhanceGraph (FG 2X, flow at 1920x1080 like 4K capture with realtime NR).
@@ -40,8 +40,16 @@ extern "C" {
 }
 using namespace veyra;
 namespace {
-constexpr int W=3840,H=2160,FlowW=1920,FlowH=1080,N=10,D=40,Band=64,Warmup=2,Block=8;
-constexpr int BW=W+(N+2)*D; // background strip wide enough for the orbit pan
+constexpr int W=3840,H=2160,FlowW=1920,FlowH=1080,N=10,Band=64,Warmup=2,Block=8;
+// Pixels per real frame (VEYRA_J0_SPEED, default 40 = the original J0; GTA VI pans reach ~150-180).
+int D=40;
+int BW=W+(N+2)*D; // background strip wide enough for the orbit pan
+// Camera variants (2026-11-27): background at view depth kZBg, character at kZCh. The orbit pan
+// is a camera translating sideways, so every background pixel moves exactly D px (one depth);
+// the character, static on screen, moves with the camera. Projection as the product's.
+// VEYRA_J0_ZBG / VEYRA_J0_ZCH override the view depths (DLSS FG's near/far split sits at linearized
+// depth 600 ~ view depth 60 here; 300/5 puts the background far and the character near).
+float kZBg=50.f,kZCh=25.f;constexpr float kNear=.1f,kFar=1000.f;
 
 float hash01(int x,int y,uint32_t seed){
     uint32_t v=uint32_t(x)*0x9e3779b9u^uint32_t(y)*0x85ebca6bu^seed*0xc2b2ae35u;
@@ -119,8 +127,28 @@ Scene makeScene(bool orbit){
     }
     return s;
 }
+// Product projection (DlssFgBackend: 90 degree vertical FOV, near .1, far 1000), row-vector.
+struct Mat{float m[4][4]{};};
+Mat mul(const Mat& a,const Mat& b){Mat r;for(int i=0;i<4;++i)for(int j=0;j<4;++j){float s=0;for(int k=0;k<4;++k)s+=a.m[i][k]*b.m[k][j];r.m[i][j]=s;}return r;}
+Mat identity(){Mat r;for(int i=0;i<4;++i)r.m[i][i]=1;return r;}
+Mat projection(){Mat p=identity();const float px=float(H)/float(W),pz=kFar/(kFar-kNear),pw=-kNear*pz;
+    p.m[0][0]=px;p.m[2][2]=pz;p.m[2][3]=1;p.m[3][2]=pw;p.m[3][3]=0;return p;}
+Mat projectionInverse(){Mat q=identity();const float px=float(H)/float(W),pz=kFar/(kFar-kNear),pw=-kNear*pz;
+    q.m[0][0]=1/px;q.m[2][2]=0;q.m[2][3]=1/pw;q.m[3][2]=1;q.m[3][3]=-pz/pw;return q;}
+float ndcDepth(float z){const float pz=kFar/(kFar-kNear),pw=-kNear*pz;return pz+pw/z;}
+// One background depth moves D px per frame: tx = D * zBg / focal (focal = H/2 px).
+float cameraStep(bool orbit){return orbit?float(D)*kZBg/(float(H)*.5f):0.f;}
+void fillCamera(ngx::DlssFgCamera& cam,int frame,bool orbit,bool motionIncluded,bool transpose){
+    const float tx=cameraStep(orbit);const Mat P=projection(),Pi=projectionInverse();
+    Mat T=identity(),Ti=identity();T.m[3][0]=tx;Ti.m[3][0]=-tx;   // current view -> previous view
+    const Mat toPrev=mul(mul(Pi,T),P),fromPrev=mul(mul(Pi,Ti),P);
+    auto put=[&](float(&dst)[4][4],const Mat& s){for(int i=0;i<4;++i)for(int j=0;j<4;++j)dst[i][j]=transpose?s.m[j][i]:s.m[i][j];};
+    put(cam.viewToClip,P);put(cam.clipToView,Pi);put(cam.clipToPrevClip,toPrev);put(cam.prevClipToClip,fromPrev);
+    cam.position[0]=tx*float(frame);cam.position[1]=cam.position[2]=0;
+    cam.nearPlane=kNear;cam.farPlane=kFar;cam.fovY=1.5707963f;cam.motionIncluded=motionIncluded;
+}
 bool uploadMotion(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& ring,ID3D12Resource* motion,ID3D12Resource* upload,
-                  const std::vector<uint16_t>& halves,bool first,bool common){
+                  const std::vector<uint16_t>& halves,bool first,bool common,DXGI_FORMAT format=DXGI_FORMAT_R16G16_FLOAT){
     // The FSR path hands registered textures back in COMMON; DLSS reads the probe as SRV.
     const auto rest=common?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     void* data=nullptr;if(FAILED(upload->Map(0,nullptr,&data)))return false;
@@ -130,7 +158,7 @@ bool uploadMotion(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& ring,ID3D12
     b.Transition={motion,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,first?D3D12_RESOURCE_STATE_COMMON:rest,D3D12_RESOURCE_STATE_COPY_DEST};
     list->ResourceBarrier(1,&b);
     D3D12_TEXTURE_COPY_LOCATION dst{},src{};dst.pResource=motion;dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    src.pResource=upload;src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;src.PlacedFootprint.Footprint={DXGI_FORMAT_R16G16_FLOAT,UINT(W),UINT(H),1,UINT(W*4)};
+    src.pResource=upload;src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;src.PlacedFootprint.Footprint={format,UINT(W),UINT(H),1,UINT(W*4)};
     list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
     b.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_DEST;b.Transition.StateAfter=rest;
     list->ResourceBarrier(1,&b);
@@ -183,9 +211,34 @@ int wmain(int argc,wchar_t** argv){
     const std::filesystem::path dir=argv[1];const std::wstring backend=argv[2],sceneName=argv[3],variant=argv[4];
     const bool fsr=backend==L"fsr";if(!fsr&&backend!=L"dlss")return 2;
     const bool orbit=sceneName==L"orbit";if(!orbit&&sceneName!=L"walk")return 2;
-    const int mode=variant==L"zero"?0:variant==L"product"?1:variant==L"ideal"?2:variant==L"blocky"?3:variant==L"zeroband"?4:variant==L"inverted"?5:variant==L"garbage"?6:variant==L"nrflow"?7:variant==L"nrzero"?8:variant==L"product-only"?9:variant==L"zero-only"?10:variant==L"auto-only"?11:-1;if(mode<0)return 2;
+    int mode=variant==L"zero"?0:variant==L"product"?1:variant==L"ideal"?2:variant==L"blocky"?3:variant==L"zeroband"?4:variant==L"inverted"?5:variant==L"garbage"?6:variant==L"nrflow"?7:variant==L"nrzero"?8:variant==L"product-only"?9:variant==L"zero-only"?10:variant==L"auto-only"?11:-1;
+    // Camera variants (DLSS): a real moving camera and layered depth, as games pass them.
+    //   cam-ideal        camera + depth, vectors include camera motion (ideal total), cameraMotionIncluded=1
+    //   cam-object       camera + depth, vectors = object motion only, cameraMotionIncluded=0 (engine style)
+    //   cam-garbage      cam-ideal with +120 px vectors: does DLSS FG read the vectors now?
+    //   cam-object-zero  cameraMotionIncluded=0 with zero vectors: camera alone
+    //   depth-only       stationary camera, layered depth, ideal vectors
+    //   cam-ideal-T / cam-object-T  matrices transposed (convention check)
+    const int camMode=variant==L"cam-ideal"?1:variant==L"cam-object"?2:variant==L"cam-garbage"?3:variant==L"cam-object-zero"?4:
+                      variant==L"depth-only"?5:variant==L"cam-ideal-T"?6:variant==L"cam-object-T"?7:0;
+    if(camMode)mode=12;
+    // Camera-aligned DLSS FG (orbit, 2X): before each real frame the previous frame is shifted so
+    // its background lines up with the current one and fed with reset; DLSS FG then interpolates
+    // the aligned pair (background still, character moving) and the result is shifted back by
+    // half the camera step. aligned-still also takes on-screen-still pixels from the real frame.
+    const int alignMode=variant==L"aligned"?1:variant==L"aligned-still"?2:0;
+    if(alignMode)mode=0;
+    if(mode<0)return 2;
+    if(wchar_t speed[16]{};GetEnvironmentVariableW(L"VEYRA_J0_SPEED",speed,16)){const int s=_wtoi(speed);if(s>=4&&s<=400)D=s;}
+    BW=W+(N+2)*D;
+    if(wchar_t z[16]{};GetEnvironmentVariableW(L"VEYRA_J0_ZBG",z,16))kZBg=float(_wtof(z));
+    if(wchar_t z[16]{};GetEnvironmentVariableW(L"VEYRA_J0_ZCH",z,16))kZCh=float(_wtof(z));
+    float minSep=40.f;if(wchar_t z[16]{};GetEnvironmentVariableW(L"VEYRA_J0_MINSEP",z,16))minSep=float(_wtof(z));
+    // depth-only also passes a camera (stationary) so the depth parameters reach DLSS FG.
+    const bool withCamera=camMode!=0,objectMotion=camMode==2||camMode==4||camMode==7,transposed=camMode==6||camMode==7;
+    const bool cameraMoves=orbit&&camMode!=5;
     std::filesystem::create_directories(dir);CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-    const std::string label=std::string(fsr?"fsr":"dlss")+"-"+(orbit?"orbit":"walk")+"-"+std::filesystem::path(variant).string();
+    const std::string label=std::string(fsr?"fsr":"dlss")+"-"+(orbit?"orbit":"walk")+"-"+std::filesystem::path(variant).string()+"-"+std::to_string(D)+"px";
     const Scene scene=makeScene(orbit);
     gfx::D3D12DeviceContext ctx;gfx::CommandSlotRing ring;Status st=Status::Ok;gfx::DeviceContextDesc dd;dd.enableDebugLayer=true;
     if(!ctx.initialize(dd,st)||!ring.initialize(ctx.device(),ctx.directQueue(),ctx.fence(),ctx.fenceEvent(),6,st))return 2;
@@ -195,7 +248,7 @@ int wmain(int argc,wchar_t** argv){
     gd.frameGenerationBackend=fsr?engine::FrameGenerationBackend::Fsr:engine::FrameGenerationBackend::Dlss;
     gd.fgMotion=mode==11?engine::MotionSource::Automatic:mode==1||mode==9?engine::MotionSource::OpticalFlow:engine::MotionSource::Zero;
     if(mode==7||mode==8){gd.enableNr=true;gd.nrWidth=FlowW;gd.nrHeight=FlowH;gd.nrMotion=mode==7?engine::MotionSource::OpticalFlow:engine::MotionSource::Zero;gd.enableNvofStandalone=mode==7;}
-    const bool probe=mode!=1&&mode<7;
+    const bool probe=(mode!=1&&mode<7)||mode==12;
     // Keep the original J0 experiment's explicitly requested standalone flow.
     // *-only cases exercise the real consumer gate with NR/SR/standalone all off.
     if(mode==1)gd.enableNvofStandalone=true;
@@ -205,6 +258,13 @@ int wmain(int argc,wchar_t** argv){
         motion=pipeline::makeTexture(ctx.device(),W,H,DXGI_FORMAT_R16G16_FLOAT,false);upload=pipeline::makeUploadBuffer(ctx.device(),uint64_t(W)*H*4);
         if(!motion||!upload)return 2;gd.fgMotionProbe=motion.Get();
     }
+    ngx::DlssFgCamera camera;pipeline::ComPtr<ID3D12Resource> depth,depthUpload;
+    if(camMode){
+        depth=pipeline::makeTexture(ctx.device(),W,H,DXGI_FORMAT_R32_FLOAT,false);depthUpload=pipeline::makeUploadBuffer(ctx.device(),uint64_t(W)*H*4);
+        if(!depth||!depthUpload)return 2;gd.fgDepthProbe=depth.Get();
+        if(withCamera){fillCamera(camera,0,cameraMoves,!objectMotion,transposed);camera.minObjectSeparation=minSep;gd.fgCameraProbe=&camera;}
+    }
+    std::vector<uint16_t> depthBits(camMode?size_t(W)*H*2:0);
     if(!graph.initialize(gd)||!graph.createViews()){std::cerr<<"graph initialize failed"<<std::endl;return 2;}
     AVFrame* f=av_frame_alloc();if(!f)return 2;
     f->width=W;f->height=H;f->format=AV_PIX_FMT_RGBA;f->color_range=AVCOL_RANGE_JPEG;f->color_trc=AVCOL_TRC_IEC61966_2_1;f->colorspace=AVCOL_SPC_RGB;
@@ -233,11 +293,39 @@ int wmain(int argc,wchar_t** argv){
                     if(mode==4&&(std::abs(scene.dist(x,y,scene.chOffset(k)))<=Block||scene.disoccluded(x,y,k)))v={0,0};
                     if(mode==5)v={-v[0],-v[1]};
                     if(mode==6)v={120,0};
+                    if(mode==12){
+                        if(camMode==3)v={120,0};
+                        else if(camMode==4)v={0,0};
+                        else if(objectMotion){
+                            // Object motion = total minus what the camera alone gives a static
+                            // point at this pixel's depth (current->previous, focal H/2 px).
+                            const float z=scene.covered(x,y,scene.chOffset(k))?kZCh:kZBg;
+                            v[0]-=cameraStep(orbit)*(float(H)*.5f)/z;
+                        }
+                    }
                 }
                 halves[(size_t(y)*W+x)*2]=DirectX::PackedVector::XMConvertFloatToHalf(v[0]);
                 halves[(size_t(y)*W+x)*2+1]=DirectX::PackedVector::XMConvertFloatToHalf(v[1]);
             }
             if(!uploadMotion(ctx,ring,motion.Get(),upload.Get(),halves,k==0,fsr)){ok=false;break;}
+        }
+        if(camMode){
+            const float dBg=ndcDepth(kZBg),dCh=ndcDepth(kZCh);
+            for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+                const float d=scene.covered(x,y,scene.chOffset(k))?dCh:dBg;
+                std::memcpy(&depthBits[(size_t(y)*W+x)*2],&d,4);
+            }
+            if(!uploadMotion(ctx,ring,depth.Get(),depthUpload.Get(),depthBits,k==0,false,DXGI_FORMAT_R32_FLOAT)){ok=false;break;}
+            if(withCamera){fillCamera(camera,k,cameraMoves,!objectMotion,transposed);camera.minObjectSeparation=minSep;}
+        }
+        if(alignMode&&orbit&&k>0){
+            // Previous frame shifted so its background matches frame k (columns past the edge
+            // come from frame k), fed with reset: DLSS FG's history becomes this aligned frame.
+            for(int y=0;y<H;++y){auto* row=f->data[0]+size_t(y)*f->linesize[0];for(int x=0;x<W;++x){
+                const auto p=x+D<W?scene.pixel(x+D,y,k-1):scene.pixel(x,y,k);row[x*4]=p[0];row[x*4+1]=p[1];row[x*4+2]=p[2];row[x*4+3]=255;}}
+            pipeline::EnhanceGraph::FrameOutputs primed;
+            ok=graph.process(f,k*(1000.0/30)-1000.0/60,true,primed,uint64_t(1000+k))&&ring.waitIdle()&&graph.resolveGeneration(primed);
+            if(!ok)break;
         }
         for(int y=0;y<H;++y){auto* row=f->data[0]+size_t(y)*f->linesize[0];for(int x=0;x<W;++x){const auto p=scene.pixel(x,y,k);row[x*4]=p[0];row[x*4+1]=p[1];row[x*4+2]=p[2];row[x*4+3]=255;}}
         pipeline::EnhanceGraph::FrameOutputs out;sink::RgbaImage shown;
@@ -272,6 +360,18 @@ int wmain(int argc,wchar_t** argv){
             ++generated;
             if(item.validity!=pipeline::GenerationValidity::Valid||k<Warmup)continue;
             sink::RgbaImage gen;if(!sink::readRgba8(ctx,ring,graph.generatedFrameResource(item.lease->slot),gen)){ok=false;break;}
+            if(alignMode&&orbit){
+                // Undo the alignment for the middle frame: shift right by half a camera step
+                // (left edge: the real frame). aligned-still: on-screen-still pixels (the
+                // character, static in an orbit) come from the real frame.
+                sink::RgbaImage t=gen;const int s=D/2;
+                for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+                    const bool still=alignMode==2&&scene.covered(x,y,0);
+                    const auto* src=still||x-s<0?&shown.pixels[(size_t(y)*W+x)*4]:&gen.pixels[(size_t(y)*W+x-s)*4];
+                    std::memcpy(&t.pixels[(size_t(y)*W+x)*4],src,4);
+                }
+                gen=std::move(t);
+            }
             if(k>Warmup){wobble(previousReal,gen);wobble(gen,shown);}
             ++evaluated;const double mid=k-.5;const int oG=scene.chOffset(mid),oA=scene.chOffset(k-1),oB=scene.chOffset(k);
             const bool keep=k==N-1;std::vector<std::array<uint8_t,3>> gtImage,genImage,errImage;
