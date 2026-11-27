@@ -10,9 +10,11 @@
 //   mode 1  warp the previous frame into the current frame's view ("aligned previous"); the graph
 //           gives it to DLSS FG with reset, then the real current frame, so DLSS FG interpolates a
 //           pair whose background is still
-//   mode 2  per generated frame at time t: move the result back by the fraction of the camera
-//           motion that time t has (exact for the affine), and take pixels that are still on
-//           screen while the camera moves (the tracked character) from the real frames
+//           (two layers: the world camera-aligned, on-screen-still pixels such as the character
+//           left in place, so neither makes the full pan in the pair DLSS FG sees)
+//   mode 2  per generated frame at time t: move the world layer back by the fraction of the camera
+//           motion that time t has (exact for the affine); the screen layer stays where it is
+// In game 27 Nov the one-layer version cleaned the world but made the character travel the full pan.
 // Harness (FgMotionBoundaryTests aligned-still, 150 px pan): background error 10.9 -> 0.57,
 // silhouette band 7.18 -> 5.99, character interior exact.
 Texture2D<float2> motion : register(t0);        // work extent, current->previous pixels
@@ -33,7 +35,7 @@ cbuffer FgAlignConstants : register(b0)
     uint iteration;   // mode 0: 0 = unweighted start
     float sigma;      // mode 0: Cauchy scale in pixels
     float t;          // mode 2: generated frame time (0 previous, 1 current)
-    uint flags;       // 1: still-pixel composite
+    uint flags;       // unused
     uint unused;
 };
 
@@ -55,6 +57,29 @@ float2 toPrevious(float2 x, float a[6])
     const float2 n = (x - centre()) / halfW();
     const float2 p = float2(a[0] * n.x + a[1] * n.y + a[2], a[3] * n.x + a[4] * n.y + a[5]);
     return p * halfW() + centre();
+}
+
+bool inside(float2 p) { return all(p >= 0) && all(p <= float2(workW, workH)); }
+
+// Screen layer weight: 1 where the motion is nearer zero than the camera motion (on screen in the
+// same place in both frames: the tracked character, the HUD), 0 where it follows the camera.
+// Only meaningful while the camera moves; slow pans leave everything to DLSS FG.
+float screenLayer(float2 x, float a[6])
+{
+    const int2 xi = clamp(int2(x), int2(0, 0), int2(workW - 1, workH - 1));
+    const float2 v = motion.Load(int3(xi, 0));
+    const float2 cam = toPrevious(x, a) - x;
+    const float c = length(cam);
+    if (!usable(v) || c < 24.0) return 0.0;
+    return smoothstep(-0.15, 0.15, (length(v - cam) - length(v)) / c) * smoothstep(24.0, 48.0, c);
+}
+// Dilated a few pixels so the character's edge never falls into the camera layer.
+float stillAround(float2 x, float a[6])
+{
+    float m = 0.0;
+    [unroll] for (int j = -1; j <= 1; ++j) [unroll] for (int i = -1; i <= 1; ++i)
+        m = max(m, screenLayer(x + float2(i, j) * 6.0, a));
+    return m;
 }
 
 groupshared float waveSums[32][12];
@@ -127,21 +152,27 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     const float2 size = float2(workW, workH);
     float a[6]; bool valid; loadFit(a, valid);
     if (mode == 1) {
-        // Aligned previous frame: previous content seen from the current view.
-        const float2 p = valid ? toPrevious(x, a) : x;
-        const bool inside = all(p >= 0) && all(p <= size);
-        output[id.xy] = inside ? previousFrame.SampleLevel(linearClamp, p / size, 0) : currentFrame[id.xy];
+        // Aligned previous frame, two layers. Camera layer (the world): previous content seen from
+        // the current view. Screen layer (the tracked character, on screen in the same place in both
+        // frames): previous content in place. DLSS FG then sees a pair in which nothing makes the
+        // full pan; a background point hidden by the character in the previous frame takes the
+        // current frame (zero motion).
+        if (!valid) { output[id.xy] = previousFrame[id.xy]; return; }
+        const float sx = stillAround(x, a);
+        const float2 p = toPrevious(x, a);
+        const bool bgOk = inside(p) && screenLayer(p, a) < 0.5;
+        const float4 bg = bgOk ? previousFrame.SampleLevel(linearClamp, p / size, 0) : currentFrame[id.xy];
+        output[id.xy] = lerp(bg, previousFrame[id.xy], sx);
         return;
     }
-    // mode 2: DLSS FG interpolated the aligned pair in the current view. At time t a static point
-    // sits at q = p + (1 - t) (A(p) - p); find p for this pixel q = x (2x2 solve, exact for affine).
+    // mode 2: DLSS FG interpolated the two-layer pair. The screen layer is already where it belongs
+    // at time t. The camera layer is in the current view: a static point sits at
+    // q = p + (1 - t) (A(p) - p) at time t; find p for this pixel q = x (2x2 solve, exact for affine).
     const float4 g = generated[id.xy];
-    const float4 realBlend = lerp(previousFrame[id.xy], currentFrame[id.xy], t);
     if (!valid) { output[id.xy] = g; return; }
     const float s = 1.0 - t;
-    // Pixel-space affine: A(p) = J p + c.
     const float2x2 J = float2x2(a[0], a[1], a[3], a[4]);
-    const float2 c0 = centre(), h = float2(halfW(), halfW());
+    const float2 c0 = centre();
     const float2 cPix = float2(a[2], a[5]) * halfW() + c0 - mul(J, c0);
     const float2x2 Mq = float2x2(1 + s * (J[0][0] - 1), s * J[0][1], s * J[1][0], 1 + s * (J[1][1] - 1));
     const float detq = Mq[0][0] * Mq[1][1] - Mq[0][1] * Mq[1][0];
@@ -150,14 +181,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         const float2 rhs = x - s * cPix;
         p = float2(Mq[1][1] * rhs.x - Mq[0][1] * rhs.y, -Mq[1][0] * rhs.x + Mq[0][0] * rhs.y) / detq;
     }
-    const bool inside = all(p >= 0) && all(p <= size);
-    float4 shifted = inside ? generated.SampleLevel(linearClamp, p / size, 0) : realBlend;
-    if ((flags & 1u) != 0) {
-        // Still on screen while the camera moves (an orbited character): the real frames are exact.
-        const float2 v = motion[id.xy];
-        const float camera = length(toPrevious(x, a) - x);
-        const float still = usable(v) ? (1.0 - smoothstep(1.5, 4.0, length(v))) * smoothstep(8.0, 24.0, camera) : 0.0;
-        shifted = lerp(shifted, realBlend, still);
+    float4 bg;
+    if (inside(p) && screenLayer(p, a) < 0.5) {
+        bg = generated.SampleLevel(linearClamp, p / size, 0);
+    } else {
+        // Not in the current frame at p (off screen, or behind the character): the previous frame
+        // still shows it, at the camera-moved position.
+        const float2 pp = toPrevious(p, a);
+        bg = inside(pp) ? previousFrame.SampleLevel(linearClamp, pp / size, 0) : g;
     }
-    output[id.xy] = float4(shifted.rgb, g.a);
+    output[id.xy] = float4(lerp(bg, g, stillAround(x, a)).rgb, g.a);
 }
